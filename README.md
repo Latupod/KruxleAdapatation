@@ -11,4 +11,4 @@ An adaptation on the beta climbing wordle game kruxle (at kruxle.com)
 I take no credit for the original kruxle game and I strongly suggest you play the original before mine as it has all the original features some of which have been disabled in mine
 The aim of this project was simply to add the endless mode so I could play it for my own entertainment
 
-use this link to preview: https://html-preview.github.io/url=https://github.com/Latupod/KruxleAdapatation/blob/main/Kruxle_%20the%20daily%20climbing%20puzzle.html
+use this link to preview: https://html-preview.github.io/url=https://github.com/Latupod/KruxleAdapatation/blob/main/index.html
