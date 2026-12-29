@@ -1,0 +1,579 @@
+/*! Endless lead generator for the local Kruxle copy. */
+(function (root) {
+  const KINDS = ["pebble", "wedge", "tile", "moon", "pill", "gem", "drop", "round"];
+  const XMIN = 54;
+  const XMAX = 346;
+  const METRE = 95;
+  const STATIC_FOOT_MIN = 52;
+
+  function mulberry32(seed) {
+    let s = seed >>> 0;
+    return function () {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = s;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function clamp(v, a, b) {
+    return Math.max(a, Math.min(b, v));
+  }
+
+  function dist(a, b) {
+    return Math.hypot(a.x - b.x, a.y - b.y);
+  }
+
+  function difficulty(y) {
+    return clamp(y / (METRE * 26), 0, 1);
+  }
+
+  function pick(rand, list) {
+    return list[(rand() * list.length) | 0];
+  }
+
+  function holdGap(a, b) {
+    return dist(a, b) - (a.r || 0) - (b.r || 0);
+  }
+
+  function box(h) {
+    const r = h.r || 8;
+    return { left: h.x - r, right: h.x + r, bottom: h.y - r, top: h.y + r };
+  }
+
+  function boxesOverlap(a, b, pad) {
+    pad = pad == null ? 3 : pad;
+    const A = box(a);
+    const B = box(b);
+    return A.left < B.right + pad && A.right + pad > B.left && A.bottom < B.top + pad && A.top + pad > B.bottom;
+  }
+
+  function overlaps(holds, h, pad) {
+    for (let i = 0; i < holds.length; i++) {
+      if (boxesOverlap(holds[i], h, pad)) return true;
+    }
+    return false;
+  }
+
+  function place(world, local, h, required) {
+    const all = world.concat(local);
+    if (!overlaps(all, h)) {
+      local.push(h);
+      return h;
+    }
+    const tries = required ? 18 : 10;
+    for (let k = 0; k < tries; k++) {
+      const dx = (k % 2 ? 1 : -1) * (8 + 6 * ((k / 2) | 0));
+      const dy = required ? ((k % 3) - 1) * 5 : (k % 2 ? 6 : -6);
+      const trial = { ...h, x: clamp(h.x + dx, XMIN, XMAX), y: Math.max(48, h.y + dy) };
+      if (!overlaps(all, trial)) {
+        local.push(trial);
+        return trial;
+      }
+    }
+    if (!required) return null;
+    for (let k = 1; k <= 14; k++) {
+      for (const sign of [-1, 1]) {
+        const trial = { ...h, x: clamp(h.x + sign * k * 8, XMIN, XMAX) };
+        if (!overlaps(all, trial)) {
+          local.push(trial);
+          return trial;
+        }
+      }
+    }
+    return null;
+  }
+
+  function spineReachable(prev, next, maxGap) {
+    const gap = holdGap(prev, next);
+    const rise = next.y - prev.y;
+    return gap <= maxGap && rise >= 4 && rise <= 110 && next.y > prev.y;
+  }
+
+  function sectionStyle(sectionIndex) {
+    return sectionIndex % 2 === 0 ? "static" : "dynamic";
+  }
+
+  function nearestHandDist(holds, foot) {
+    let best = Infinity;
+    for (let i = 0; i < holds.length; i++) {
+      const h = holds[i];
+      if (h.foot) continue;
+      best = Math.min(best, dist(h, foot));
+    }
+    return best;
+  }
+
+  function nearestFootDist(holds, hand) {
+    let best = Infinity;
+    for (let i = 0; i < holds.length; i++) {
+      const h = holds[i];
+      if (!h.foot) continue;
+      best = Math.min(best, dist(h, hand));
+    }
+    return best;
+  }
+
+  function openingHolds(rand) {
+    const side = rand() < 0.5 ? -1 : 1;
+    const holds = [
+      { paint: 3, turn: 0.28, kind: "big", x: 200, y: 196, r: 22, slots: 2, rank: 1, rest: true },
+      { paint: 1, turn: 0.17, kind: "chip", x: 176, y: 84, r: 8, foot: true },
+      { paint: 0, turn: 0.13, kind: "chip", x: 224, y: 84, r: 8, foot: true },
+      { paint: 1, turn: -0.2, kind: "drop", x: 200 + side * 52, y: 214, r: 14, rank: 2 },
+      { paint: 1, turn: 0.18, kind: "gem", x: 200 - side * 40, y: 248, r: 14, rank: 3 },
+      { paint: 1, turn: 0.05, kind: "pebble", x: 200 + side * 18, y: 292, r: 16, rank: 4 },
+    ];
+    const foot = { paint: 4, turn: -0.1, kind: "chip", x: 200 - side * 18, y: 168, r: 8, foot: true };
+    if (!overlaps(holds, foot)) holds.push(foot);
+    else {
+      const trial = { ...foot, x: clamp(foot.x - side * 22, XMIN, XMAX), y: 156 };
+      if (!overlaps(holds, trial)) holds.push(trial);
+    }
+    return holds;
+  }
+
+  function makeHand(rand, spec) {
+    const d = spec.diff;
+    const rest = !!spec.rest;
+    const style = spec.style;
+    let kind;
+    let r;
+    let slots = 1;
+    if (rest) {
+      kind = "big";
+      r = 22;
+      slots = 2;
+    } else if (style === "static") {
+      kind = pick(rand, KINDS);
+      r = Math.round(10 + rand() * 4 - d * 1.5);
+      r = clamp(r, 10, 14);
+      slots = 1;
+    } else if (style === "dynamic") {
+      const roll = rand();
+      if (roll < 0.16) {
+        kind = "macro3";
+        r = 28 + ((rand() * 3) | 0);
+        slots = 3;
+      } else if (roll < 0.82) {
+        kind = "big";
+        r = 18 + ((rand() * 5) | 0);
+        slots = 2;
+      } else {
+        kind = pick(rand, KINDS);
+        r = 15 + ((rand() * 3) | 0);
+        slots = 1;
+      }
+    } else {
+      const big = spec.big || rand() < 0.22 - d * 0.12;
+      kind = big ? "big" : pick(rand, KINDS);
+      r = big ? 22 : Math.round(14 - d * 4 + rand() * 2);
+      slots = big ? 2 : 1;
+    }
+    const h = {
+      paint: spec.paint,
+      turn: (rand() - 0.5) * 1.2,
+      kind: kind,
+      x: spec.x,
+      y: spec.y,
+      r: r,
+      rank: spec.rank,
+      style: style,
+    };
+    if (slots > 1) h.slots = slots;
+    if (rest) h.rest = true;
+    return h;
+  }
+
+  function addFeet(rand, world, local, from, to, diff, step, style, sectionFeet) {
+    if (style === "dynamic") return;
+    const long = dist(from, to) > 64;
+    const due = step % 2 === 0 || long;
+    if (!due && rand() > 0.28 - diff * 0.08) return;
+    const hands = world.concat(local);
+    for (let k = 0; k < 14; k++) {
+      const side = rand() < 0.5 ? -1 : 1;
+      const foot = {
+        paint: (rand() * 5) | 0,
+        turn: (rand() - 0.5) * 0.8,
+        kind: "chip",
+        x: clamp(to.x + side * (46 + rand() * 34 + k * 2), XMIN, XMAX),
+        y: to.y - (78 + rand() * 28 + k * 2),
+        r: 7 + ((rand() * 2) | 0),
+        foot: true,
+        style: style,
+      };
+      if (foot.y <= 40) continue;
+      if (nearestHandDist(hands, foot) < STATIC_FOOT_MIN + 4) continue;
+      const placedFoot = place(world, local, foot, false);
+      if (!placedFoot) continue;
+      if (nearestHandDist(world.concat(local), placedFoot) < STATIC_FOOT_MIN) {
+        local.pop();
+        continue;
+      }
+      return;
+    }
+  }
+
+  function addSide(rand, world, local, near, paint, diff, style) {
+    const chance = style === "static" ? 0.72 - diff * 0.1 : 0.28 - diff * 0.08;
+    if (rand() > chance) return;
+    const side = makeHand(rand, {
+      diff: diff,
+      paint: paint,
+      style: style,
+      x: clamp(near.x + (rand() < 0.5 ? -1 : 1) * (style === "static" ? 44 + rand() * 34 : 56 + rand() * 36), XMIN, XMAX),
+      y: near.y + (rand() - 0.35) * (style === "static" ? 22 : 28),
+      rank: 0,
+    });
+    side.rank = undefined;
+    if (style === "static" && nearestFootDist(world.concat(local), side) < STATIC_FOOT_MIN) return;
+    place(world, local, side, false);
+  }
+
+  function nextSpinePoint(rand, prev, diff, tighten, style) {
+    const dynamic = style === "dynamic";
+    const maxGap = (tighten ? 78 : dynamic ? 94 : 80) - diff * 6;
+    let dy = dynamic ? 72 + rand() * (22 - diff * 3) : 36 + rand() * (14 - diff * 2);
+    let dx = (rand() - 0.5) * (dynamic ? 90 + diff * 28 : 48 + diff * 20);
+    if (prev.x < 110) dx = Math.abs(dx);
+    if (prev.x > 290) dx = -Math.abs(dx);
+    let x = clamp(prev.x + dx, XMIN, XMAX);
+    let y = prev.y + dy;
+    let guard = 0;
+    const radius = dynamic ? 20 : 12;
+    while (holdGap(prev, { x: x, y: y, r: radius }) > maxGap && guard++ < 8) {
+      dy *= 0.86;
+      x = prev.x + (x - prev.x) * 0.82;
+      y = prev.y + Math.max(dynamic ? 48 : 32, dy);
+    }
+    return { x: clamp(x, XMIN, XMAX), y: y, maxGap: maxGap };
+  }
+
+  function buildSection(state, tighten) {
+    const rand = state.rand;
+    const holds = [];
+    const spine = [];
+    const paint = state.section % 5;
+    const style = sectionStyle(state.section);
+    const diff = difficulty(state.y);
+    const count = 8 + ((rand() * 4) | 0);
+    const restGap = diff < 0.35 ? 240 : diff < 0.7 ? 300 : 380;
+    const projectedTop = state.y + count * (style === "dynamic" ? 70 : 50);
+    const wantRest =
+      state.section < 3 ||
+      projectedTop - state.lastRestY > restGap ||
+      state.rank - (state.lastRestRank || 1) >= 9;
+    let prev = state.tip;
+    let clipHold = null;
+    let clipIndex = 3 + ((rand() * 3) | 0);
+    const sectionFeet = { count: 0 };
+
+    for (let i = 0; i < count; i++) {
+      const last = i === count - 1;
+      const rest = last && wantRest;
+      const pt = nextSpinePoint(rand, prev, diff, tighten, style);
+      state.rank += 1;
+      const hold = makeHand(rand, {
+        diff: diff,
+        paint: paint,
+        style: style,
+        x: pt.x,
+        y: pt.y,
+        rank: state.rank,
+        rest: rest,
+      });
+      const placed = place(state.holds, holds, hold, true);
+      if (!placed) return null;
+      if (!spineReachable(prev, placed, pt.maxGap + 8)) {
+        placed.x = clamp(prev.x + (placed.x - prev.x) * 0.7, XMIN, XMAX);
+        placed.y = prev.y + clamp(placed.y - prev.y, style === "dynamic" ? 56 : 32, style === "dynamic" ? 92 : 62);
+        if (overlaps(state.holds.concat(holds.filter((h) => h !== placed)), placed)) return null;
+      }
+      addFeet(rand, state.holds, holds, prev, placed, diff, i, style, sectionFeet);
+      addSide(rand, state.holds, holds, placed, paint, diff, style);
+      spine.push(placed);
+      if (i === clipIndex) clipHold = placed;
+      prev = placed;
+    }
+
+    if (style === "dynamic") {
+      let worstFrom = state.tip;
+      let worstTo = spine[0];
+      let worstGap = holdGap(state.tip, spine[0]);
+      for (let i = 1; i < spine.length; i++) {
+        const gap = holdGap(spine[i - 1], spine[i]);
+        if (gap > worstGap) {
+          worstGap = gap;
+          worstFrom = spine[i - 1];
+          worstTo = spine[i];
+        }
+      }
+      if (worstGap > 62) {
+        const foot = {
+          paint: (rand() * 5) | 0,
+          turn: (rand() - 0.5) * 0.8,
+          kind: "chip",
+          x: clamp((worstFrom.x + worstTo.x) / 2 + (rand() - 0.5) * 24, XMIN, XMAX),
+          y: Math.min(worstFrom.y, worstTo.y) - 46 - rand() * 12,
+          r: 7 + ((rand() * 2) | 0),
+          foot: true,
+          style: style,
+        };
+        if (foot.y > 40) place(state.holds, holds, foot, false);
+      }
+    }
+
+    if (!clipHold) clipHold = spine[Math.max(0, spine.length - 3)];
+    const last = spine[spine.length - 1];
+    const draw = {
+      x: clamp(clipHold.x + (rand() - 0.5) * 18, 70, 330),
+      y: clipHold.y + 46 + rand() * 18,
+      first: clipHold.y,
+      limit: last.y,
+      done: false,
+    };
+    if (draw.y - clipHold.y > 90) draw.y = clipHold.y + 70;
+    if (draw.limit < draw.y + 8) draw.limit = draw.y + 24;
+
+    return {
+      holds: holds,
+      draws: [draw],
+      spine: spine,
+      style: style,
+      top: Math.max(last.y, draw.y),
+      restY: last.rest ? last.y : state.lastRestY,
+      restRank: last.rest ? last.rank : state.lastRestRank,
+      tip: last,
+    };
+  }
+
+  function sectionOk(prevTip, section, world) {
+    let prev = prevTip;
+    for (let i = 0; i < section.spine.length; i++) {
+      const h = section.spine[i];
+      if (!spineReachable(prev, h, 96)) return false;
+      prev = h;
+    }
+    const draw = section.draws[0];
+    const stance = section.spine.find((h) => h.y === draw.first) || section.spine[0];
+    if (dist(stance, draw) > 92) return false;
+    if (draw.y - stance.y > 210) return false;
+    if (draw.limit < stance.y) return false;
+    const rest = section.spine.find((h) => h.rest);
+    if (rest && rest.slots !== 2) return false;
+    const feet = section.holds.filter((h) => h.foot);
+    if (section.style === "dynamic" && feet.length > 1) return false;
+    if (section.style === "static") {
+      const hands = (world || []).concat(section.holds);
+      for (let i = 0; i < section.holds.length; i++) {
+        const h = section.holds[i];
+        if (!h.foot && !h.rest && (h.slots || 1) > 1) return false;
+        if (h.foot && nearestHandDist(hands, h) < STATIC_FOOT_MIN) return false;
+      }
+    }
+    for (let i = 0; i < section.holds.length; i++) {
+      for (let j = i + 1; j < section.holds.length; j++) {
+        if (boxesOverlap(section.holds[i], section.holds[j])) return false;
+      }
+    }
+    return true;
+  }
+
+  function createState(seed) {
+    const rand = mulberry32(seed >>> 0);
+    const holds = openingHolds(rand);
+    const tip = holds.find((h) => h.rank === 4);
+    return {
+      seed: seed >>> 0,
+      rand: rand,
+      holds: holds,
+      draws: [],
+      parts: [{ top: 292, style: "opening" }],
+      rank: 4,
+      section: 0,
+      y: tip.y,
+      tip: tip,
+      lastRestY: 196,
+      lastRestRank: 1,
+    };
+  }
+
+  function growState(state) {
+    let section = null;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const snapshot = {
+        randState: null,
+        rank: state.rank,
+        tip: state.tip,
+      };
+      section = buildSection(state, attempt > 3);
+      if (section && sectionOk(snapshot.tip, section, state.holds)) break;
+      state.rank = snapshot.rank;
+      section = null;
+    }
+    if (!section) {
+      const fallbackPrev = state.tip;
+      state.rank += 1;
+      const hold = {
+        paint: state.section % 5,
+        turn: 0,
+        kind: "big",
+        x: clamp(fallbackPrev.x + (fallbackPrev.x < 200 ? 36 : -36), XMIN, XMAX),
+        y: fallbackPrev.y + 62,
+        r: 22,
+        slots: 2,
+        rank: state.rank,
+        rest: true,
+        style: sectionStyle(state.section),
+      };
+      const local = [];
+      const placedFallback = place(state.holds, local, hold, true) || hold;
+      section = {
+        holds: [placedFallback],
+        draws: [
+          {
+            x: placedFallback.x,
+            y: placedFallback.y + 52,
+            first: placedFallback.y,
+            limit: placedFallback.y,
+            done: false,
+          },
+        ],
+        spine: [placedFallback],
+        style: sectionStyle(state.section),
+        top: placedFallback.y + 52,
+        restY: placedFallback.y,
+        restRank: placedFallback.rank,
+        tip: placedFallback,
+      };
+    }
+    state.holds.push.apply(state.holds, section.holds);
+    state.draws.push.apply(state.draws, section.draws);
+    state.parts.push({ top: section.top, style: section.style });
+    state.tip = section.tip;
+    state.y = section.tip.y;
+    state.lastRestY = section.restY;
+    state.lastRestRank = section.restRank;
+    state.section += 1;
+    return section;
+  }
+
+  function ensureHeight(state, minTop, minRank) {
+    while (
+      state.parts[state.parts.length - 1].top < minTop ||
+      (minRank && state.rank < minRank)
+    ) {
+      growState(state);
+    }
+  }
+
+  function buildWall(seed, minRank) {
+    const state = createState(seed);
+    ensureHeight(state, 1300, minRank || 24);
+    return state;
+  }
+
+  function validateWall(state) {
+    const errors = [];
+    if (!state.holds[0] || !state.holds[0].rest || state.holds[0].slots !== 2) {
+      errors.push("missing start rest");
+    }
+    if (!state.holds[1] || !state.holds[1].foot || !state.holds[2] || !state.holds[2].foot) {
+      errors.push("missing start feet");
+    }
+    const ranked = state.holds.filter((h) => h.rank).sort((a, b) => a.rank - b.rank);
+    for (let i = 1; i < ranked.length; i++) {
+      if (ranked[i].rank !== ranked[i - 1].rank + 1 && ranked[i].rank !== ranked[i - 1].rank) {
+        errors.push("rank gap at " + ranked[i].rank);
+      }
+      if (!spineReachable(ranked[i - 1], ranked[i], 98)) {
+        errors.push("unreachable " + ranked[i - 1].rank + "->" + ranked[i].rank);
+      }
+    }
+    for (let i = 0; i < state.draws.length; i++) {
+      const d = state.draws[i];
+      const stance = ranked.find((h) => Math.abs(h.y - d.first) < 1.5) || ranked[0];
+      if (dist(stance, d) > 100) errors.push("draw far from stance " + i);
+      if (d.limit + 1 < d.first) errors.push("draw limit before first " + i);
+    }
+    const rests = state.holds.filter((h) => h.rest);
+    if (rests.length < 2) errors.push("too few rests");
+    for (let i = 0; i < rests.length; i++) {
+      if ((rests[i].slots || 1) < 2) errors.push("rest without two slots");
+    }
+    for (let i = 0; i < state.holds.length; i++) {
+      for (let j = i + 1; j < state.holds.length; j++) {
+        if (boxesOverlap(state.holds[i], state.holds[j])) {
+          errors.push("overlap " + i + "/" + j);
+        }
+      }
+    }
+    const styles = (state.parts || []).map((p) => p.style).filter((s) => s === "static" || s === "dynamic");
+    for (let i = 0; i < styles.length; i++) {
+      const expect = i % 2 === 0 ? "static" : "dynamic";
+      if (styles[i] !== expect) errors.push("style order at section " + i);
+    }
+    const staticHands = state.holds.filter((h) => h.style === "static" && !h.foot && !h.rest);
+    for (let i = 0; i < staticHands.length; i++) {
+      if ((staticHands[i].slots || 1) > 1) errors.push("static matcher hold");
+    }
+    const staticFeet = state.holds.filter((h) => h.style === "static" && h.foot);
+    for (let i = 0; i < staticFeet.length; i++) {
+      if (nearestHandDist(state.holds, staticFeet[i]) < STATIC_FOOT_MIN) {
+        errors.push("static foot too close");
+      }
+    }
+    for (let i = 1; i < (state.parts || []).length; i++) {
+      if (state.parts[i].style !== "dynamic") continue;
+      const top = state.parts[i].top;
+      const bottom = state.parts[i - 1].top;
+      const feet = state.holds.filter((h) => h.foot && h.style === "dynamic" && h.y > bottom - 90 && h.y <= top + 1);
+      if (feet.length > 1) errors.push("dynamic section has too many feet");
+    }
+    return errors;
+  }
+
+  root.SECTIONS = {
+    metre: METRE,
+    growAhead: 1100,
+    build: buildWall,
+    validate: validateWall,
+  };
+
+  root.MoreLead = function () {
+    const Lead = root.Lead;
+    if (!Lead) return;
+    Lead.make = function (seed, sections) {
+      const game = Lead.blank(seed, []);
+      const state = createState(seed);
+      game.holds = state.holds;
+      game.draws = state.draws;
+      game.parts = state.parts;
+      game._endless = state;
+      game.more = function () {
+        return true;
+      };
+      game.grow = function () {
+        growState(state);
+        game.holds = state.holds;
+        game.draws = state.draws;
+        game.parts = state.parts;
+      };
+      const wantRank = 28;
+      ensureHeight(state, 1300, wantRank);
+      game.holds = state.holds;
+      game.draws = state.draws;
+      game.parts = state.parts;
+      return Lead.ready(game);
+    };
+  };
+
+  root.EndlessLead = {
+    build: buildWall,
+    validate: validateWall,
+    createState: createState,
+    growState: growState,
+  };
+})(typeof window !== "undefined" ? window : globalThis);
